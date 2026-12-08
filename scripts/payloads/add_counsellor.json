@@ -1,0 +1,9 @@
+{
+  "action": "add_user",
+  "tenant_code": "DEMO",
+  "role": "counsellor",
+  "branch_code": "AND",
+  "name": "Test Counsellor",
+  "email": "counsellor@example.com",
+  "firebase_uid": "PASTE-A-SECOND-FIREBASE-UID"
+}

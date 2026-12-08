@@ -1,0 +1,15 @@
+version = 0.1
+
+[default.global.parameters]
+region = "ap-south-1"
+
+[default.build.parameters]
+cached = true
+
+[default.deploy.parameters]
+stack_name = "ratls-crm-dev"
+resolve_s3 = true
+s3_prefix = "ratls-crm-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+parameter_overrides = "EnvName=dev FirebaseProjectId=genesisv1-uat DbMinCapacity=0 DbMaxCapacity=4 CorsAllowedOrigins=http://localhost:5173,https://development.reachandteach.in"

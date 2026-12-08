@@ -1,0 +1,17 @@
+{
+  "action": "create_tenant",
+  "code": "DEMO",
+  "name": "Demo School",
+  "institution_type": "school",
+  "plan_key": "growth",
+  "enforcement_mode": "log_only",
+  "branches": [
+    {"code": "AND", "name": "Andheri"},
+    {"code": "THN", "name": "Thane"}
+  ],
+  "admin": {
+    "name": "Your Name",
+    "email": "you@example.com",
+    "firebase_uid": "PASTE-YOUR-FIREBASE-UID-FROM-genesisv1-uat"
+  }
+}

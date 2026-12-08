@@ -1,0 +1,414 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  RATLS CRM backend - milestone 1 (foundation, leads, tasks, portal).
+  Aurora PostgreSQL Serverless v2 via the RDS Data API (no VPC, no NAT), Firebase auth.
+
+Parameters:
+  EnvName:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, uat, prod]
+  FirebaseProjectId:
+    Type: String
+    Description: Firebase project whose ID tokens this environment accepts
+  DbEngineVersion:
+    Type: String
+    Default: "16.6"
+    Description: Aurora PostgreSQL version (16.3+ is needed for scale-to-zero)
+  DbMinCapacity:
+    Type: Number
+    Default: 0
+    Description: Minimum ACUs. 0 lets dev/uat pause when idle (first request after a pause takes ~15 s)
+  DbMaxCapacity:
+    Type: Number
+    Default: 4
+  CorsAllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173"
+    Description: Comma-separated frontend origins (e.g. https://development.reachandteach.in)
+
+Conditions:
+  IsProd: !Equals [!Ref EnvName, prod]
+  CanPause: !Equals [!Ref DbMinCapacity, 0]
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Architectures: [arm64]
+    MemorySize: 512
+    Timeout: 20
+    Layers: [!Ref SharedLayer]
+    LoggingConfig:
+      LogGroup: !Ref LambdaLogGroup
+    Environment:
+      Variables:
+        ENV_NAME: !Ref EnvName
+        DB_CLUSTER_ARN: !GetAtt DbCluster.DBClusterArn
+        DB_SECRET_ARN: !Ref AppDbSecret
+        DB_NAME: crm
+        EVENT_BUS_NAME: !Ref EventBus
+        OUTBOX_RELAY_FUNCTION: !Sub ratls-crm-${EnvName}-outbox-relay
+        PERMS_TTL_SECONDS: "120"
+
+Resources:
+  LambdaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub /ratls-crm/${EnvName}/lambda
+      RetentionInDays: !If [IsProd, 90, 30]
+
+  # ---------------------------------------------------------------- Database
+  AppDbSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Name: !Sub ratls-crm/${EnvName}/db/app_runtime
+      Description: Login for app_runtime, the role every API Lambda uses (always under Row-Level Security)
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "app_runtime"}'
+        GenerateStringKey: password
+        PasswordLength: 40
+        ExcludePunctuation: true
+
+  DbCluster:
+    Type: AWS::RDS::DBCluster
+    DeletionPolicy: Snapshot
+    UpdateReplacePolicy: Snapshot
+    Properties:
+      DBClusterIdentifier: !Sub ratls-crm-${EnvName}
+      Engine: aurora-postgresql
+      EngineVersion: !Ref DbEngineVersion
+      DatabaseName: crm
+      MasterUsername: migrator
+      ManageMasterUserPassword: true          # password lives in Secrets Manager, rotated by RDS
+      EnableHttpEndpoint: true                # RDS Data API
+      StorageEncrypted: true
+      BackupRetentionPeriod: !If [IsProd, 14, 7]
+      DeletionProtection: !If [IsProd, true, false]
+      CopyTagsToSnapshot: true
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: !Ref DbMinCapacity
+        MaxCapacity: !Ref DbMaxCapacity
+        SecondsUntilAutoPause: !If [CanPause, 600, !Ref AWS::NoValue]
+
+  DbWriter:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBClusterIdentifier: !Ref DbCluster
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      PubliclyAccessible: false
+
+  # ---------------------------------------------------------------- Shared code
+  SharedLayer:
+    Type: AWS::Serverless::LayerVersion
+    Properties:
+      LayerName: !Sub ratls-crm-${EnvName}-shared
+      ContentUri: src/shared/          # contains python/crm_shared, the layout Lambda expects
+      CompatibleRuntimes: [python3.12]
+      CompatibleArchitectures: [arm64]
+      RetentionPolicy: Delete
+
+  # ---------------------------------------------------------------- Events
+  EventBus:
+    Type: AWS::Events::EventBus
+    Properties:
+      Name: !Sub ratls-crm-${EnvName}
+
+  ReminderScheduleGroup:
+    Type: AWS::Scheduler::ScheduleGroup
+    Properties:
+      Name: !Sub ratls-crm-${EnvName}-reminders
+
+  SchedulerInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: {Service: scheduler.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals: {"aws:SourceAccount": !Ref AWS::AccountId}
+      Policies:
+        - PolicyName: invoke-reminder-fire
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt ReminderFireFunction.Arn
+
+  # ---------------------------------------------------------------- HTTP API
+  HttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      CorsConfiguration:
+        AllowOrigins: !Ref CorsAllowedOrigins
+        AllowHeaders: [authorization, content-type, x-branch-id, x-lead-id, if-none-match]
+        AllowMethods: [GET, POST, PATCH, DELETE, OPTIONS]
+        ExposeHeaders: [etag]
+        MaxAge: 600
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 200
+        ThrottlingRateLimit: 100
+      Auth:
+        DefaultAuthorizer: FirebaseAuthorizer
+        Authorizers:
+          FirebaseAuthorizer:
+            FunctionArn: !GetAtt AuthorizerFunction.Arn
+            AuthorizerPayloadFormatVersion: "2.0"
+            EnableSimpleResponses: true
+            EnableFunctionDefaultPermissions: true
+            Identity:
+              Headers: [Authorization]
+              ReauthorizeEvery: 300
+
+  AuthorizerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-authorizer
+      CodeUri: src/authorizer/
+      Handler: authorizer.handler
+      Environment:
+        Variables:
+          FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+
+  CoreApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-core-api
+      CodeUri: src/core/
+      Handler: core_api.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+      Events:
+        Me:          {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /v1/me}}
+        UiConfig:    {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: /v1/config/ui}}
+        ListConfig:  {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET, Path: "/v1/config/lists/{list_key}"}}
+
+  LeadsApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-leads-api
+      CodeUri: src/leads/
+      Handler: leads_api.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ratls-crm-${EnvName}-outbox-relay
+      Events:
+        List:          {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: /v1/leads}}
+        Create:        {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: /v1/leads}}
+        Get:           {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: "/v1/leads/{id}"}}
+        Update:        {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PATCH, Path: "/v1/leads/{id}"}}
+        Archive:       {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/leads/{id}/archive"}}
+        Restore:       {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/leads/{id}/restore"}}
+        Reassign:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/leads/{id}/reassign"}}
+        Notes:         {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/leads/{id}/notes"}}
+        Journey:       {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: "/v1/leads/{id}/journey"}}
+        AddStudent:    {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/leads/{id}/students"}}
+        UpdateStudent: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PATCH, Path: "/v1/leads/{id}/students/{student_id}"}}
+
+  TasksApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-tasks-api
+      CodeUri: src/tasks/
+      Handler: tasks_api.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ratls-crm-${EnvName}-outbox-relay
+      Events:
+        List:     {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: /v1/tasks}}
+        Create:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: /v1/tasks}}
+        Get:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: "/v1/tasks/{id}"}}
+        Update:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PATCH, Path: "/v1/tasks/{id}"}}
+        Complete: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/tasks/{id}/complete"}}
+        Cancel:   {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/tasks/{id}/cancel"}}
+        Reassign: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: "/v1/tasks/{id}/reassign"}}
+
+  PortalApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-portal-api
+      CodeUri: src/portal/
+      Handler: portal_api.handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+            - Effect: Allow
+              Action: lambda:InvokeFunction
+              Resource: !Sub arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:ratls-crm-${EnvName}-outbox-relay
+      Events:
+        Profile:      {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: /v1/portal/profile}}
+        EditProfile:  {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: PATCH, Path: /v1/portal/profile}}
+        Appointments: {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: GET,   Path: /v1/portal/appointments}}
+        Book:         {Type: HttpApi, Properties: {ApiId: !Ref HttpApi, Method: POST,  Path: /v1/portal/appointments}}
+
+  # ---------------------------------------------------------------- Workers
+  OutboxRelayFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-outbox-relay
+      CodeUri: src/workers/
+      Handler: outbox_relay.handler
+      Timeout: 60
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+            - Effect: Allow
+              Action: events:PutEvents
+              Resource: !GetAtt EventBus.Arn
+      Events:
+        EveryMinute:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: rate(1 minute)
+
+  ReminderSchedulerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-reminder-scheduler
+      CodeUri: src/workers/
+      Handler: reminders.scheduler_handler
+      Environment:
+        Variables:
+          SCHEDULE_GROUP: !Ref ReminderScheduleGroup
+          REMINDER_FUNCTION_ARN: !GetAtt ReminderFireFunction.Arn
+          SCHEDULER_ROLE_ARN: !GetAtt SchedulerInvokeRole.Arn
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+            - Effect: Allow
+              Action: [scheduler:CreateSchedule, scheduler:DeleteSchedule]
+              Resource: !Sub arn:${AWS::Partition}:scheduler:${AWS::Region}:${AWS::AccountId}:schedule/${ReminderScheduleGroup}/*
+            - Effect: Allow
+              Action: iam:PassRole
+              Resource: !GetAtt SchedulerInvokeRole.Arn
+      Events:
+        TaskEvents:
+          Type: EventBridgeRule
+          Properties:
+            EventBusName: !Ref EventBus
+            Pattern:
+              source: [ratls.crm]
+              detail-type: [task.created, task.rescheduled, task.cancelled, task.completed]
+
+  ReminderFireFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-reminder-fire
+      CodeUri: src/workers/
+      Handler: reminders.fire_handler
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: !Ref AppDbSecret
+
+  MigratorFunction:
+    Type: AWS::Serverless::Function
+    DependsOn: DbWriter
+    Properties:
+      FunctionName: !Sub ratls-crm-${EnvName}-migrator
+      CodeUri: src/migrator/
+      Handler: migrator.handler
+      Timeout: 900
+      MemorySize: 1024
+      Environment:
+        Variables:
+          DB_OWNER_SECRET_ARN: !GetAtt DbCluster.MasterUserSecret.SecretArn
+          APP_DB_SECRET_ARN: !Ref AppDbSecret
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action: [rds-data:ExecuteStatement, rds-data:BeginTransaction, rds-data:CommitTransaction, rds-data:RollbackTransaction]
+              Resource: !GetAtt DbCluster.DBClusterArn
+            - Effect: Allow
+              Action: secretsmanager:GetSecretValue
+              Resource: [!GetAtt DbCluster.MasterUserSecret.SecretArn, !Ref AppDbSecret]
+      Events:
+        DailyMaintenance:
+          Type: ScheduleV2
+          Properties:
+            ScheduleExpression: cron(30 21 * * ? *)      # 03:00 IST
+            Input: '{"action": "maintenance"}'
+
+  # ---------------------------------------------------------------- Alarms
+  ErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub ratls-crm-${EnvName}-api-5xx
+      Namespace: AWS/ApiGateway
+      MetricName: 5xx
+      Dimensions: [{Name: ApiId, Value: !Ref HttpApi}]
+      Statistic: Sum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 10
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+
+Outputs:
+  ApiUrl:
+    Description: Base URL for the frontend (VITE_API_URL)
+    Value: !Sub https://${HttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}
+  MigratorFunctionName:
+    Value: !Ref MigratorFunction
+  DbClusterArn:
+    Value: !GetAtt DbCluster.DBClusterArn
+  AppDbSecretArn:
+    Value: !Ref AppDbSecret
+  OwnerDbSecretArn:
+    Description: Master (migrator) credentials, managed by RDS. Use in the RDS Query Editor.
+    Value: !GetAtt DbCluster.MasterUserSecret.SecretArn
