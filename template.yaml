@@ -12,10 +12,15 @@ Parameters:
   FirebaseProjectId:
     Type: String
     Description: Firebase project whose ID tokens this environment accepts
+  RequireVerifiedEmail:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Email/Google sign-ins need a verified email. Set "false" only for dev test accounts.
   DbEngineVersion:
     Type: String
-    Default: "16.6"
-    Description: Aurora PostgreSQL version (16.3+ is needed for scale-to-zero)
+    Default: "16.15"
+    Description: Aurora PostgreSQL version offered in the region (aws rds describe-db-engine-versions). 16.3+ is needed for scale-to-zero
   DbMinCapacity:
     Type: Number
     Default: 0
@@ -34,7 +39,7 @@ Conditions:
 
 Globals:
   Function:
-    Runtime: python3.12
+    Runtime: python3.13
     Architectures: [arm64]
     MemorySize: 512
     Timeout: 20
@@ -105,7 +110,7 @@ Resources:
     Properties:
       LayerName: !Sub ratls-crm-${EnvName}-shared
       ContentUri: src/shared/          # contains python/crm_shared, the layout Lambda expects
-      CompatibleRuntimes: [python3.12]
+      CompatibleRuntimes: [python3.13]
       CompatibleArchitectures: [arm64]
       RetentionPolicy: Delete
 
@@ -175,6 +180,7 @@ Resources:
       Environment:
         Variables:
           FIREBASE_PROJECT_ID: !Ref FirebaseProjectId
+          REQUIRE_VERIFIED_EMAIL: !Ref RequireVerifiedEmail
       Policies:
         - Statement:
             - Effect: Allow

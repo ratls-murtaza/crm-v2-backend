@@ -6,12 +6,12 @@
   "plan_key": "growth",
   "enforcement_mode": "log_only",
   "branches": [
-    {"code": "AND", "name": "Andheri"},
-    {"code": "THN", "name": "Thane"}
+    {"code": "ADH", "name": "Andheri"},
+    {"code": "THA", "name": "Thane"}
   ],
   "admin": {
-    "name": "Your Name",
-    "email": "you@example.com",
-    "firebase_uid": "PASTE-YOUR-FIREBASE-UID-FROM-genesisv1-uat"
+    "name": "RATLS DEV",
+    "email": "ratlsdev@reachandteach.in",
+    "firebase_uid": "Lq8ouYqYq0ffHF2cWMDFXUgX7g73"
   }
 }

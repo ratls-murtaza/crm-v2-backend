@@ -121,7 +121,7 @@ def test_feature_not_in_plan():
 def test_authorizer():
     t = make_tenant()
 
-    def verify(token, project):
+    def verify(token, project, require_verified_email=True):
         if token != "good":
             raise InvalidToken("bad")
         return {"sub": f"uid-admin-{t['code'][1:]}"}
@@ -137,5 +137,5 @@ def test_authorizer():
 
 def test_unknown_firebase_user_gets_nothing():
     res = authorizer.handler({"headers": {"authorization": "Bearer x"}}, db=app_db(),
-                             verify=lambda tok, p: {"sub": "stranger"})
+                             verify=lambda tok, p, **kw: {"sub": "stranger"})
     assert res == {"isAuthorized": False}

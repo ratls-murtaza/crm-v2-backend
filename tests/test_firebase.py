@@ -71,3 +71,8 @@ def test_alg_none_rejected():
     p = make_token().split(".")[1]
     with pytest.raises(InvalidToken):
         verify_id_token(f"{h}.{p}.", PROJECT, key_lookup=lookup)
+
+
+def test_unverified_email_allowed_when_switched_off():
+    token = make_token(email_verified=False)
+    assert verify_id_token(token, PROJECT, key_lookup=lookup, require_verified_email=False)["sub"] == "uid-1"

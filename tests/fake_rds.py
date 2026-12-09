@@ -24,6 +24,19 @@ class DataApiError(Exception):
     pass
 
 
+class UnsupportedResultException(Exception):
+    pass
+
+
+def _no_duplicates(pairs):
+    """The real Data API refuses JSON results with duplicate column names."""
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise UnsupportedResultException(
+            "The result can't be converted to JSON because it has a duplicate column.")
+    return dict(pairs)
+
+
 def _literal(field):
     if field.get("isNull"):
         return "NULL"
@@ -122,7 +135,7 @@ class FakeRdsData:
             text = render(sql, parameters)
             if _returns_rows(text):
                 lines = s.run(f"WITH __r AS ({text}) SELECT coalesce(json_agg(__r), '[]') FROM __r")
-                rows = json.loads("\n".join(l for l in lines if l.strip()) or "[]")
+                rows = json.loads("\n".join(l for l in lines if l.strip()) or "[]", object_pairs_hook=_no_duplicates)
                 for r in rows:  # the Data API returns json/jsonb values as strings
                     for k, v in r.items():
                         if isinstance(v, dict):

@@ -3,7 +3,7 @@
 Milestone 1: **foundation, leads, tasks and the parent/student portal**, built to the design doc
 *"RATLS CRM: Database Schema (Access, Configuration and Data)"*.
 
-- Python 3.12 on AWS Lambda (arm64), API Gateway HTTP API, Firebase authentication
+- Python 3.13 on AWS Lambda (arm64), API Gateway HTTP API, Firebase authentication
 - Aurora PostgreSQL Serverless v2 through the **RDS Data API**: no VPC, no NAT gateway, no connection pool
 - Row-Level Security on every client table; the app's database role can never see another client
 - No third-party Python packages, so `sam build` works on Windows without Docker
@@ -25,7 +25,7 @@ Milestone 1: **foundation, leads, tasks and the parent/student portal**, built t
 
 ```
 template.yaml               all AWS resources (SAM)
-samconfig.toml              dev deploy settings (Mumbai, genesisv1-uat)
+samconfig.toml              dev deploy settings (Mumbai, testv1)
 src/shared/python/crm_shared/   shared layer: db, request pipeline, access rules, config compiler, Firebase
 src/authorizer/             API Gateway Lambda authorizer
 src/core/                   GET /v1/me, /v1/config/ui, /v1/config/lists/{key}
@@ -38,7 +38,7 @@ scripts/                    deploy.ps1 and Lambda payloads
 
 ## Deploy to the dev account (Windows)
 
-You need the AWS CLI signed in to the **dev** account, the AWS SAM CLI, and Python 3.12.
+You need the AWS CLI signed in to the **dev** account, the AWS SAM CLI, and Python 3.13 (it must match the Lambda runtime for `sam build`).
 The account needs its **default VPC** in ap-south-1 (Aurora uses it; Lambdas don't).
 
 ```powershell
@@ -51,7 +51,7 @@ migrator: it creates the `app_runtime` login, applies the SQL migrations, syncs 
 catalogue and releases the base config. The first deploy takes about 15 minutes (Aurora).
 Later code-only deploys take 1-2 minutes.
 
-**Create your first client.** In Firebase console → `genesisv1-uat` → Authentication, copy your
+**Create your first client.** In Firebase console → `testv1-a7084` → Authentication, copy your
 user's UID into `scripts/payloads/create_tenant.json`, then:
 
 ```powershell
@@ -107,6 +107,9 @@ python -m pytest
   `permissions_version` changes (any role, grant, team, membership, plan or deactivation change).
 - **Counsellors can create tasks** in their default role (needed to book appointments). Untick
   `tasks.create` in a client's role grid if they shouldn't.
+- **Verified emails:** the design doc requires them for email/Google sign-ins. `RequireVerifiedEmail=false`
+  in `samconfig.toml` turns this off for **dev only** (test accounts with dummy emails). Keep it `true`
+  for uat and prod. Users are always matched by Firebase UID, never by email.
 - **Migrations are append-only.** The migrator refuses to run if an applied file changed; add `0006_...sql`.
 
 ## Next milestones

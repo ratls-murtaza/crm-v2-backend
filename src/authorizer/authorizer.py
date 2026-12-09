@@ -15,6 +15,8 @@ from crm_shared.firebase import InvalidToken, verify_id_token
 from crm_shared.log import log
 
 PROJECT_ID = os.environ.get("FIREBASE_PROJECT_ID", "")
+# "false" only in dev, for test accounts with dummy emails (design doc: verified email required)
+REQUIRE_VERIFIED_EMAIL = os.environ.get("REQUIRE_VERIFIED_EMAIL", "true").lower() != "false"
 DENY = {"isAuthorized": False}
 
 
@@ -31,7 +33,7 @@ def handler(event, context=None, db=None, verify=verify_id_token):
     if not token:
         return DENY
     try:
-        claims = verify(token, PROJECT_ID)
+        claims = verify(token, PROJECT_ID, require_verified_email=REQUIRE_VERIFIED_EMAIL)
     except InvalidToken as exc:
         log("auth_rejected", reason=str(exc))
         return DENY

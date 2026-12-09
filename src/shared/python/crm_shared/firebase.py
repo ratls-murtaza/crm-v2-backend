@@ -66,8 +66,12 @@ def rs256_verify(message, signature, n, e):
     return hmac.compare_digest(em, expected)
 
 
-def verify_id_token(token, project_id, now=None, key_lookup=get_key):
-    """Return the token's claims, or raise InvalidToken."""
+def verify_id_token(token, project_id, now=None, key_lookup=get_key, require_verified_email=True):
+    """Return the token's claims, or raise InvalidToken.
+
+    require_verified_email=False skips the verified-email rule (dev environments with
+    test accounts). Users are matched by Firebase UID, never by email, either way.
+    """
     if not token or token.count(".") != 2:
         raise InvalidToken("malformed token")
     h64, p64, s64 = token.split(".")
@@ -99,6 +103,6 @@ def verify_id_token(token, project_id, now=None, key_lookup=get_key):
         raise InvalidToken("auth_time in the future")
     # Email and Google sign-ins must have a verified email (design doc section 5).
     provider = (claims.get("firebase") or {}).get("sign_in_provider")
-    if provider in ("password", "google.com") and not claims.get("email_verified"):
+    if require_verified_email and provider in ("password", "google.com") and not claims.get("email_verified"):
         raise InvalidToken("email not verified")
     return claims

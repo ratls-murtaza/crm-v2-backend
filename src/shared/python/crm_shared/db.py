@@ -195,8 +195,9 @@ class Db:
         tx = Tx(self, tx_id)
         try:
             tx.query(
-                "SELECT set_config('app.tenant_id', :t, true), set_config('app.user_id', :u, true),"
-                " set_config('app.lead_id', :l, true), set_config('app.firebase_uid', :f, true)",
+                # Distinct aliases: the Data API rejects results with duplicate column names.
+                "SELECT set_config('app.tenant_id', :t, true) AS tenant_id, set_config('app.user_id', :u, true) AS user_id,"
+                " set_config('app.lead_id', :l, true) AS lead_id, set_config('app.firebase_uid', :f, true) AS firebase_uid",
                 t=str(tenant_id or ""), u=str(user_id or ""), l=str(lead_id or ""), f=firebase_uid or "",
             )
             yield tx
